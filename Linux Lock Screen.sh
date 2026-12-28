@@ -130,10 +130,10 @@ cat > "$EXTENSIONS/$UUID/metadata.json" <<'NIGHTSTAND_FILE'
 {
   "uuid": "nightstand-lock@local",
   "name": "Nightstand Lock Screen",
-  "description": "Analog clock on the left and month calendar on the right of the lock screen, with live weather and AQI for IACS below. Look inspired by taclab/nightstand-clock.",
+  "description": "Analog clock on the left and month calendar on the right of the lock screen, with live weather and AQI for your city below. Look inspired by taclab/nightstand-clock.",
   "shell-version": ["50"],
   "session-modes": ["user", "unlock-dialog"],
-  "version-name": "1.7"
+  "version-name": "1.8"
 }
 NIGHTSTAND_FILE
 
@@ -484,19 +484,24 @@ import Soup from 'gi://Soup?version=3.0';
 import St from 'gi://St';
 
 // ---- Easy things to change -------------------------------------------------
-const PLACE = 'IACS, Kolkata';
-const LATITUDE = 22.4987;
-const LONGITUDE = 88.3688;
+// null finds your city from your internet address. If that is wrong (a VPN, or
+// some internet providers), set it here, for example:
+// {name: 'London', latitude: 51.5074, longitude: -0.1278}
+const FIXED_PLACE = null;
 const REFRESH_SECONDS = 15 * 60;
 // ----------------------------------------------------------------------------
 const RETRY_SECONDS = 2 * 60;
 const STALE_MS = 2 * 60 * 60 * 1000;
 
-const WHERE = `latitude=${LATITUDE}&longitude=${LONGITUDE}&timeformat=unixtime&timezone=Asia%2FKolkata`;
-const WEATHER_URL = `https://api.open-meteo.com/v1/forecast?${WHERE}&forecast_days=1` +
+const LOCATE_URL = 'https://get.geojs.io/v1/ip/geo.json';
+const whereQuery = ({latitude, longitude}) =>
+    `latitude=${latitude}&longitude=${longitude}&timeformat=unixtime&timezone=auto`;
+const weatherUrl = place =>
+    `https://api.open-meteo.com/v1/forecast?${whereQuery(place)}&forecast_days=1` +
     '&current=temperature_2m,relative_humidity_2m,weather_code,is_day' +
     '&daily=temperature_2m_max,temperature_2m_min';
-const AIR_URL = `https://air-quality-api.open-meteo.com/v1/air-quality?${WHERE}&current=us_aqi,pm2_5`;
+const airUrl = place =>
+    `https://air-quality-api.open-meteo.com/v1/air-quality?${whereQuery(place)}&current=us_aqi,pm2_5`;
 
 const AQI_LEVELS = [
     [50, 'Good', '#34c759'],
@@ -523,6 +528,7 @@ const CONDITIONS = [
 
 export class WeatherService {
     constructor() {
+        this.place = FIXED_PLACE;
         this.weather = null;
         this.air = null;
         this.onChanged = null;
@@ -549,9 +555,41 @@ export class WeatherService {
         return JSON.parse(new TextDecoder().decode(bytes.get_data()));
     }
 
+    // Asked again at every refresh, so that it follows a laptop that travels.
+    async _locate() {
+        if (FIXED_PLACE)
+            return;
+        const found = await this._fetch(LOCATE_URL);
+        // Rounded to about 1 km. The lookup is no more exact than a city anyway.
+        const latitude = Math.round(parseFloat(found.latitude) * 100) / 100;
+        const longitude = Math.round(parseFloat(found.longitude) * 100) / 100;
+        if (!Number.isFinite(latitude) || !Number.isFinite(longitude))
+            throw new Error('no location found');
+        if (latitude !== this.place?.latitude || longitude !== this.place?.longitude) {
+            // Never show the old city's readings under the new city's name.
+            this.weather = null;
+            this.air = null;
+        }
+        const name = found.city || found.region || found.country || 'Your area';
+        this.place = {name, latitude, longitude};
+    }
+
     async _refresh() {
-        const [weather, air] = await Promise.allSettled(
-            [this._fetch(WEATHER_URL), this._fetch(AIR_URL)]);
+        let located = true;
+        try {
+            await this._locate();
+        } catch (e) {
+            // Keep using the last known place, if there is one.
+            located = false;
+            if (!this._cancellable.is_cancelled())
+                console.warn(`nightstand-lock: location lookup failed: ${e}`);
+        }
+        if (this._cancellable.is_cancelled())
+            return;
+
+        const [weather, air] = await Promise.allSettled(this.place
+            ? [this._fetch(weatherUrl(this.place)), this._fetch(airUrl(this.place))]
+            : [Promise.reject(new Error('no location')), Promise.reject(new Error('no location'))]);
         if (this._cancellable.is_cancelled())
             return;
 
@@ -559,8 +597,9 @@ export class WeatherService {
             this.weather = weather.value;
         if (air.status === 'fulfilled')
             this.air = air.value;
-        const ok = weather.status === 'fulfilled' && air.status === 'fulfilled';
-        if (!ok)
+        const updated = weather.status === 'fulfilled' && air.status === 'fulfilled';
+        const ok = located && updated;
+        if (!updated)
             console.warn(`nightstand-lock: update failed: ${weather.reason ?? air.reason}`);
 
         this._timerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT,
@@ -646,7 +685,8 @@ class WeatherStrip extends St.BoxLayout {
         const time = weather ?? air;
         const stamp = time && new Date(time.current.time * 1000)
             .toLocaleTimeString(undefined, {hour: 'numeric', minute: '2-digit'});
-        this._setColumn(this._place, PLACE, stamp ? `As of ${stamp}` : 'Waiting for internet');
+        this._setColumn(this._place, this._service.place?.name ?? 'Finding location',
+            stamp ? `As of ${stamp}` : 'Waiting for internet');
 
         this._icon.visible = !!weather;
         if (weather) {
